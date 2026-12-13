@@ -1,0 +1,6 @@
+{
+  "name": "Pulso Studio",
+  "description": "Análise inteligente de vídeo, aprimoramento automático e otimização de horário para publicar em até 3 plataformas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

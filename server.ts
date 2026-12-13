@@ -1,0 +1,467 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import multer from 'multer';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProduction = process.env.NODE_ENV === 'production';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const upload = multer({
+  dest: path.join(os.tmpdir(), 'pulso-uploads'),
+  limits: {
+    fileSize: 120 * 1024 * 1024, // 120 MB
+  },
+});
+
+const ALLOWED_PLATFORMS: Record<string, string> = {
+  tiktok: 'TikTok',
+  instagram_reels: 'Instagram Reels',
+  youtube_shorts: 'YouTube Shorts',
+  youtube: 'YouTube',
+  linkedin: 'LinkedIn',
+  x_twitter: 'X (Twitter)',
+  kwai: 'Kwai',
+  facebook_reels: 'Facebook Reels',
+};
+
+const analysisSchema = {
+  type: Type.OBJECT,
+  properties: {
+    contentSummary: {
+      type: Type.OBJECT,
+      properties: {
+        titleDetected: { type: Type.STRING },
+        niche: { type: Type.STRING },
+        targetAudience: { type: Type.STRING },
+        language: { type: Type.STRING },
+        hookTranscription: { type: Type.STRING },
+        keyTopics: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+        visualMood: { type: Type.STRING },
+        durationEstimateSec: { type: Type.NUMBER },
+      },
+      required: [
+        'titleDetected',
+        'niche',
+        'targetAudience',
+        'language',
+        'hookTranscription',
+        'keyTopics',
+        'visualMood',
+        'durationEstimateSec',
+      ],
+    },
+    qualityAudit: {
+      type: Type.OBJECT,
+      properties: {
+        enhancementNeeded: { type: Type.BOOLEAN },
+        overallVerdict: { type: Type.STRING },
+        checks: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              label: { type: Type.STRING },
+              status: {
+                type: Type.STRING,
+                enum: ['otimo', 'ajuste', 'critico'],
+              },
+              observation: { type: Type.STRING },
+              action: { type: Type.STRING },
+            },
+            required: ['id', 'label', 'status', 'observation', 'action'],
+          },
+        },
+        recommendedEnhancements: {
+          type: Type.OBJECT,
+          properties: {
+            brightness: { type: Type.NUMBER },
+            contrast: { type: Type.NUMBER },
+            saturation: { type: Type.NUMBER },
+            sharpness: { type: Type.NUMBER },
+            warmth: { type: Type.NUMBER },
+            audioGainDb: { type: Type.NUMBER },
+            trimStartSec: { type: Type.NUMBER },
+            trimEndSec: { type: Type.NUMBER },
+            targetAspectRatio: {
+              type: Type.STRING,
+              enum: ['9:16', '16:9', '1:1', 'original'],
+            },
+            recommendedHookOverlay: { type: Type.STRING },
+            subtitleCues: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startSec: { type: Type.NUMBER },
+                  endSec: { type: Type.NUMBER },
+                  text: { type: Type.STRING },
+                },
+                required: ['startSec', 'endSec', 'text'],
+              },
+            },
+            enhancementReason: { type: Type.STRING },
+          },
+          required: [
+            'brightness',
+            'contrast',
+            'saturation',
+            'sharpness',
+            'warmth',
+            'audioGainDb',
+            'trimStartSec',
+            'trimEndSec',
+            'targetAspectRatio',
+            'recommendedHookOverlay',
+            'subtitleCues',
+            'enhancementReason',
+          ],
+        },
+      },
+      required: ['enhancementNeeded', 'overallVerdict', 'checks', 'recommendedEnhancements'],
+    },
+    platformStrategies: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          platformId: { type: Type.STRING },
+          platformName: { type: Type.STRING },
+          fitRating: {
+            type: Type.STRING,
+            enum: ['Excelente', 'Bom', 'Requer Adaptação'],
+          },
+          whyItWorks: { type: Type.STRING },
+          bestPostingWindow: {
+            type: Type.OBJECT,
+            properties: {
+              dayOfWeek: { type: Type.STRING },
+              timeRange: { type: Type.STRING },
+              exactPeakTime: { type: Type.STRING },
+              timezone: { type: Type.STRING },
+              reason: { type: Type.STRING },
+            },
+            required: ['dayOfWeek', 'timeRange', 'exactPeakTime', 'timezone', 'reason'],
+          },
+          secondaryWindow: { type: Type.STRING },
+          hourlyEngagementCurve: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                hourLabel: { type: Type.STRING },
+                engagementIndex: { type: Type.NUMBER },
+              },
+              required: ['hourLabel', 'engagementIndex'],
+            },
+          },
+          optimizedTitle: { type: Type.STRING },
+          optimizedCaption: { type: Type.STRING },
+          hashtags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          expectedBoostNote: { type: Type.STRING },
+        },
+        required: [
+          'platformId',
+          'platformName',
+          'fitRating',
+          'whyItWorks',
+          'bestPostingWindow',
+          'secondaryWindow',
+          'hourlyEngagementCurve',
+          'optimizedTitle',
+          'optimizedCaption',
+          'hashtags',
+          'expectedBoostNote',
+        ],
+      },
+    },
+  },
+  required: ['contentSummary', 'qualityAudit', 'platformStrategies'],
+};
+
+function isPrivateHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|169\.254\.)/.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.post('/api/analyze-video', upload.single('video'), async (req, res) => {
+    const uploadedTempPath = req.file?.path;
+    let remoteFileName: string | undefined;
+
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error:
+            'Chave da API Gemini não configurada no servidor. Verifique as configurações em Settings > Secrets.',
+        });
+        return;
+      }
+
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo de vídeo foi enviado.' });
+        return;
+      }
+
+      let rawPlatforms: string[] = [];
+      try {
+        rawPlatforms = JSON.parse(String(req.body.platforms || '[]'));
+      } catch {
+        rawPlatforms = [];
+      }
+
+      const selectedPlatforms = rawPlatforms
+        .filter((id) => typeof id === 'string' && Boolean(ALLOWED_PLATFORMS[id]))
+        .slice(0, 3);
+
+      if (selectedPlatforms.length === 0) {
+        res.status(400).json({
+          error: 'Selecione entre 1 e 3 plataformas válidas para a análise.',
+        });
+        return;
+      }
+
+      const timezone =
+        typeof req.body.timezone === 'string' && req.body.timezone.trim()
+          ? req.body.timezone.trim().slice(0, 64)
+          : 'America/Sao_Paulo';
+
+      const creatorGoal =
+        typeof req.body.creatorGoal === 'string'
+          ? req.body.creatorGoal.trim().slice(0, 240)
+          : '';
+
+      const durationSec = Number(req.body.durationSec) || 0;
+      const width = Number(req.body.width) || 0;
+      const height = Number(req.body.height) || 0;
+      const mimeType = req.file.mimetype?.startsWith('video/')
+        ? req.file.mimetype
+        : 'video/mp4';
+
+      const platformListText = selectedPlatforms
+        .map((id) => `- ${id} (${ALLOWED_PLATFORMS[id]})`)
+        .join('\n');
+
+      const prompt = `Você é um diretor de pós-produção de vídeo, estrategista de retenção e especialista em algoritmos de redes sociais.
+Analise cuidadosamente este vídeo real enviado pelo usuário (áudio, fala, ritmo visual, iluminação, enquadramento, primeiros 3 segundos e tema) e retorne um diagnóstico completo em Português (pt-BR).
+
+Contexto do envio:
+- Resolução original: ${width > 0 && height > 0 ? `${width}x${height}` : 'Detectar pelo vídeo'}
+- Duração aproximada: ${durationSec > 0 ? `${durationSec.toFixed(1)}s` : 'Detectar pelo vídeo'}
+- Fuso horário do criador: ${timezone}
+- Objetivo adicional do criador: ${creatorGoal || 'Maximizar visualizações, retenção e engajamento orgânico'}
+- Plataformas escolhidas (retorne exatamente 1 estratégia para cada, mantendo o platformId exato):
+${platformListText}
+
+Regras obrigatórias de análise:
+1. Qualidade e Melhoria (qualityAudit):
+   - Avalie tecnicamente iluminação/exposição, contraste, nitidez, enquadramento/proporção para as plataformas escolhidas, clareza de áudio, gancho nos 3 segundos iniciais e ritmo.
+   - Defina enhancementNeeded = true se houver qualquer ganho real possível em cor, luz, volume de áudio, corte de silêncio inicial/final, re-enquadramento (ex: 9:16 para vídeos verticais/curtos) ou inserção de gancho visual/legendas. Se o vídeo já estiver tecnicamente impecável, defina enhancementNeeded = false e mantenha ajustes próximos de 0.
+   - Em recommendedEnhancements:
+     * brightness: entre -30 e 30 (0 = sem alteração)
+     * contrast: entre -20 e 40 (0 = sem alteração)
+     * saturation: entre -20 e 40 (0 = sem alteração)
+     * sharpness: entre 0 e 100
+     * warmth: entre -20 e 20
+     * audioGainDb: entre -6 e 12
+     * trimStartSec e trimEndSec: segundos para cortar se houver silêncio ou hesitação no início/fim (0 se não precisar)
+     * targetAspectRatio: escolha "9:16", "16:9", "1:1" ou "original" considerando as plataformas selecionadas
+     * recommendedHookOverlay: texto curto e magnético (máx 7 palavras) para exibir nos 3 primeiros segundos
+     * subtitleCues: até 8 trechos de legenda sincronizados com startSec e endSec baseados no que é dito ou mostrado no vídeo
+2. Estratégia e Melhor Horário por Plataforma (platformStrategies):
+   - Retorne EXATAMENTE ${selectedPlatforms.length} objetos, um para cada platformId selecionado, na mesma ordem.
+   - Analise o nicho e conteúdo específico do vídeo para determinar o MELHOR dia da semana e janela exata de horário no fuso ${timezone} para atingir o máximo de visualizações e engajamento.
+   - Em hourlyEngagementCurve, forneça exatamente 12 pontos cobrindo os horários: ["06h", "08h", "10h", "12h", "14h", "16h", "18h", "19h", "20h", "21h", "22h", "23h"] com valores inteiros de engagementIndex (10 a 100) refletindo o pico de audiência deste nicho na plataforma específica.
+   - Crie optimizedTitle, optimizedCaption (nativa para o algoritmo da plataforma) e 5 a 7 hashtags relevantes (sem # repetido).`;
+
+      let videoPart:
+        | { inlineData: { mimeType: string; data: string } }
+        | { fileData: { fileUri: string; mimeType: string } };
+
+      const INLINE_LIMIT_BYTES = 14 * 1024 * 1024;
+      if (req.file.size <= INLINE_LIMIT_BYTES) {
+        const fileBuffer = await fs.promises.readFile(req.file.path);
+        videoPart = {
+          inlineData: {
+            mimeType,
+            data: fileBuffer.toString('base64'),
+          },
+        };
+      } else {
+        const uploaded = await ai.files.upload({
+          file: req.file.path,
+          config: { mimeType },
+        });
+        remoteFileName = uploaded.name;
+
+        let fileState = await ai.files.get({ name: uploaded.name! });
+        let attempts = 0;
+        while (fileState.state === 'PROCESSING' && attempts < 45) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          fileState = await ai.files.get({ name: uploaded.name! });
+          attempts += 1;
+        }
+        if (fileState.state !== 'ACTIVE' || !fileState.uri) {
+          throw new Error('O processamento do arquivo de vídeo excedeu o tempo esperado.');
+        }
+
+        videoPart = {
+          fileData: {
+            fileUri: fileState.uri,
+            mimeType: fileState.mimeType || mimeType,
+          },
+        };
+      }
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [videoPart, { text: prompt }],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: analysisSchema,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        },
+      });
+
+      const rawJson = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(rawJson);
+
+      res.json(parsed);
+    } catch (error: unknown) {
+      const err = error as { status?: number; message?: string };
+      console.error('Erro na análise de vídeo:', err);
+      const status = typeof err?.status === 'number' ? err.status : 500;
+      let userMessage =
+        err?.message || 'Falha ao analisar o vídeo com a IA. Tente novamente.';
+
+      if (status === 403 || status === 400) {
+        userMessage =
+          'Não foi possível autenticar a chamada de análise. Verifique a chave de API configurada em Settings > Secrets.';
+      } else if (status === 429) {
+        userMessage =
+          'Limite de requisições atingido temporariamente. Aguarde alguns instantes e tente novamente.';
+      }
+
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: userMessage,
+      });
+    } finally {
+      if (uploadedTempPath && fs.existsSync(uploadedTempPath)) {
+        fs.promises.unlink(uploadedTempPath).catch(() => {});
+      }
+      if (remoteFileName) {
+        ai.files.delete({ name: remoteFileName }).catch(() => {});
+      }
+    }
+  });
+
+  app.post('/api/dispatch-webhook', async (req, res) => {
+    try {
+      const { webhookUrl, payload } = req.body as {
+        webhookUrl?: string;
+        payload?: Record<string, unknown>;
+      };
+
+      if (!webhookUrl || typeof webhookUrl !== 'string') {
+        res.status(400).json({ error: 'URL de webhook inválida.' });
+        return;
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(webhookUrl);
+      } catch {
+        res.status(400).json({ error: 'Formato de URL inválido.' });
+        return;
+      }
+
+      if (parsedUrl.protocol !== 'https:' || isPrivateHost(parsedUrl.hostname)) {
+        res.status(400).json({
+          error: 'Apenas URLs HTTPS públicas são permitidas para webhooks de publicação.',
+        });
+        return;
+      }
+
+      const response = await fetch(parsedUrl.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!response.ok) {
+        res.status(502).json({
+          error: `O endpoint de publicação respondeu com status ${response.status}.`,
+        });
+        return;
+      }
+
+      res.json({ ok: true, status: response.status });
+    } catch (error: unknown) {
+      const err = error as { message?: string };
+      res.status(500).json({
+        error: err?.message || 'Erro ao enviar payload para o webhook de publicação.',
+      });
+    }
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Pulso Studio server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
