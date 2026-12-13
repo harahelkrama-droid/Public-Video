@@ -186,6 +186,11 @@ export default function App() {
 
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        if (response.status === 404 || response.status === 405) {
+          throw new Error(
+            'Servidor de análise não encontrado neste endereço estático. Para usar a análise de IA, execute o servidor full-stack (npm run dev / Cloud Run).'
+          );
+        }
         throw new Error(
           data.error || 'Falha ao analisar o vídeo. Tente novamente.'
         );
