@@ -12,9 +12,10 @@ import { UploadStage } from './components/UploadStage';
 import { AnalysisEnhanceStage } from './components/AnalysisEnhanceStage';
 import { TimingStrategyStage } from './components/TimingStrategyStage';
 import { PublishStage } from './components/PublishStage';
+import { CommentBotStage } from './components/CommentBotStage';
 import { analyzeVideoLocallyInBrowser } from './utils/localVideoAnalyzer';
 
-type StudioStage = 'upload' | 'analyze' | 'timing' | 'publish';
+type StudioStage = 'upload' | 'analyze' | 'timing' | 'publish' | 'bot';
 
 const QUEUE_STORAGE_KEY = 'pulso_studio_queue_v1';
 
@@ -98,7 +99,9 @@ export default function App() {
       return 'America/Sao_Paulo';
     }
   });
-  const [creatorGoal, setCreatorGoal] = useState<string>('');
+  const [creatorGoal, setCreatorGoal] = useState<string>(
+    'Atrair novas pessoas, converter inscritos, manter o público ativo e gerar comentários engajados'
+  );
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisStageLabel, setAnalysisStageLabel] = useState('');
@@ -320,9 +323,10 @@ export default function App() {
     enabled: boolean;
   }> = [
     { id: 'upload', label: '1. Envio', enabled: true },
-    { id: 'analyze', label: '2. Análise e Melhoria', enabled: Boolean(analysis) },
-    { id: 'timing', label: '3. Horários de Pico', enabled: Boolean(analysis) },
-    { id: 'publish', label: '4. Publicação', enabled: true },
+    { id: 'analyze', label: '2. Análise', enabled: Boolean(analysis) },
+    { id: 'timing', label: '3. Horários', enabled: Boolean(analysis) },
+    { id: 'publish', label: '4. Publicar', enabled: true },
+    { id: 'bot', label: '5. Bot 24h', enabled: true },
   ];
 
   const activePublishUrl = enhancedVideoUrl || videoUrl;
@@ -479,6 +483,22 @@ export default function App() {
                 Ver agendamentos salvos
               </button>
             </div>
+
+            <div className="pt-5 border-t border-white/[0.06] space-y-1.5">
+              <div className="text-xs font-semibold text-slate-400">
+                Objetivo Padrão
+              </div>
+              <div className="text-xs text-slate-300 leading-relaxed">
+                Atrair público, converter inscritos, reter audiência e gerar comentários.
+              </div>
+              <button
+                type="button"
+                onClick={() => setStage('bot')}
+                className="text-xs font-medium text-blue-400 hover:text-blue-300 transition-colors cursor-pointer"
+              >
+                Configurar Bot 24h
+              </button>
+            </div>
           </div>
 
           <div className="text-[11px] text-slate-500 leading-relaxed">
@@ -559,6 +579,8 @@ export default function App() {
               onStartNewVideo={handleStartNewVideo}
             />
           )}
+
+          {stage === 'bot' && <CommentBotStage />}
         </main>
       </div>
     </div>

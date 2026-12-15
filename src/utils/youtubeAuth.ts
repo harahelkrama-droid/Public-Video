@@ -7,7 +7,7 @@ import {
   User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { YouTubeChannelInfo } from '../types';
+import { YouTubeChannelInfo, YouTubeCommentThreadItem } from '../types';
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -15,6 +15,7 @@ const auth = getAuth(app);
 const YOUTUBE_SCOPES = [
   'https://www.googleapis.com/auth/youtube.upload',
   'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
 ];
 
 const provider = new GoogleAuthProvider();
@@ -55,6 +56,21 @@ export async function signInWithYouTube(): Promise<{
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'auth/unauthorized-domain') {
+      const host =
+        typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
+      throw new Error(
+        `O domínio "${host}" não está autorizado no Firebase Auth. Adicione "${host}" em Firebase Console > Authentication > Settings > Authorized domains (projeto ${firebaseConfig.projectId}) ou acesse pelo link publicado do servidor.`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'O navegador bloqueou a janela de login do Google. Libere os pop-ups para este site e tente novamente.'
+      );
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
@@ -229,4 +245,101 @@ export async function uploadVideoToYouTubeScheduled(params: {
     videoUrl: `https://www.youtube.com/watch?v=${uploaded.id}`,
     scheduledAt: isFutureSchedule ? publishAtIso : null,
   };
+}
+
+export async function fetchChannelCommentThreads(
+  accessToken: string,
+  channelId: string
+): Promise<YouTubeCommentThreadItem[]> {
+  const url = new URL('https://www.googleapis.com/youtube/v3/commentThreads');
+  url.searchParams.set('part', 'snippet,replies');
+  url.searchParams.set('allThreadsRelatedToChannelId', channelId);
+  url.searchParams.set('maxResults', '20');
+  url.searchParams.set('order', 'time');
+
+  const res = await fetch(url.toString(), {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (res.status === 401) {
+    cachedAccessToken = null;
+    throw new Error('Sessão expirada. Conecte sua conta Google novamente.');
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      data?.error?.message || 'Não foi possível carregar os comentários do canal.'
+    );
+  }
+
+  const items = Array.isArray(data?.items) ? data.items : [];
+  return items.map((thread: Record<string, unknown>) => {
+    const snippet = (thread.snippet as Record<string, unknown>) || {};
+    const topComment = (snippet.topLevelComment as Record<string, unknown>) || {};
+    const topSnippet = (topComment.snippet as Record<string, unknown>) || {};
+    const authorChannel =
+      (topSnippet.authorChannelId as Record<string, unknown>) || {};
+    const repliesObj = (thread.replies as Record<string, unknown>) || {};
+    const replies = Array.isArray(repliesObj.comments)
+      ? repliesObj.comments
+      : [];
+
+    const hasOwnerReply = replies.some((r: Record<string, unknown>) => {
+      const rSnip = (r.snippet as Record<string, unknown>) || {};
+      const rAuth = (rSnip.authorChannelId as Record<string, unknown>) || {};
+      return rAuth.value === channelId;
+    });
+
+    return {
+      threadId: String(thread.id || ''),
+      topLevelCommentId: String(topComment.id || ''),
+      videoId: String(snippet.videoId || ''),
+      authorName: String(topSnippet.authorDisplayName || 'Inscrito'),
+      authorChannelId: authorChannel.value
+        ? String(authorChannel.value)
+        : undefined,
+      textDisplay: String(topSnippet.textOriginal || topSnippet.textDisplay || ''),
+      publishedAt: String(topSnippet.publishedAt || ''),
+      likeCount: Number(topSnippet.likeCount) || 0,
+      totalReplyCount: Number(snippet.totalReplyCount) || 0,
+      hasChannelOwnerReply: hasOwnerReply,
+    };
+  });
+}
+
+export async function postYouTubeCommentReply(
+  accessToken: string,
+  parentId: string,
+  replyText: string
+): Promise<{ id: string }> {
+  const res = await fetch(
+    'https://www.googleapis.com/youtube/v3/comments?part=snippet',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        snippet: {
+          parentId,
+          textOriginal: replyText.trim(),
+        },
+      }),
+    }
+  );
+
+  if (res.status === 401) {
+    cachedAccessToken = null;
+    throw new Error('Sessão expirada. Reconecte sua conta Google.');
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      data?.error?.message || 'Não foi possível enviar a resposta ao comentário.'
+    );
+  }
+  return { id: String(data.id || '') };
 }

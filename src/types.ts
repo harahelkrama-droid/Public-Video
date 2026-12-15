@@ -170,3 +170,48 @@ export interface VideoMetadata {
   width: number;
   height: number;
 }
+
+export type BotTone =
+  | 'amigavel'
+  | 'educativo'
+  | 'provocativo_engajamento'
+  | 'direto';
+
+export interface CommentBotConfig {
+  enabled: boolean;
+  channelId: string;
+  channelTitle: string;
+  tone: BotTone;
+  includeSubscribeCta: boolean;
+  askFollowUpQuestion: boolean;
+  customInstructions: string;
+  blockedKeywords: string[];
+  checkIntervalSec: number;
+}
+
+export interface CommentBotLogEntry {
+  id: string;
+  timestamp: string;
+  commentId: string;
+  authorName: string;
+  commentText: string;
+  replyText: string;
+  videoId: string;
+  status: 'respondido' | 'ignorado' | 'erro';
+  source: 'youtube_bot' | 'webhook_bot';
+  error?: string;
+}
+
+export interface YouTubeCommentThreadItem {
+  threadId: string;
+  topLevelCommentId: string;
+  videoId: string;
+  authorName: string;
+  authorChannelId?: string;
+  textDisplay: string;
+  publishedAt: string;
+  likeCount: number;
+  totalReplyCount: number;
+  hasChannelOwnerReply: boolean;
+}
+

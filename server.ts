@@ -310,9 +310,9 @@ async function startServer() {
           : 'America/Sao_Paulo';
 
       const creatorGoal =
-        typeof req.body.creatorGoal === 'string'
+        typeof req.body.creatorGoal === 'string' && req.body.creatorGoal.trim()
           ? req.body.creatorGoal.trim().slice(0, 240)
-          : '';
+          : 'Atrair novas pessoas, converter inscritos, manter o público ativo e gerar comentários engajados';
 
       const durationSec = Number(req.body.durationSec) || 0;
       const width = Number(req.body.width) || 0;
@@ -332,7 +332,8 @@ Contexto do envio:
 - Resolução original: ${width > 0 && height > 0 ? `${width}x${height}` : 'Detectar pelo vídeo'}
 - Duração aproximada: ${durationSec > 0 ? `${durationSec.toFixed(1)}s` : 'Detectar pelo vídeo'}
 - Fuso horário do criador: ${timezone}
-- Objetivo adicional do criador: ${creatorGoal || 'Maximizar visualizações, retenção e engajamento orgânico'}
+- Objetivo principal do criador (PRIORIDADE MÁXIMA): ${creatorGoal}
+- Diretriz obrigatória: Toda sugestão de gancho, legenda, horário de pico e CTA deve focar em atrair novos espectadores, converter inscritos no canal, manter a audiência engajada até o final e estimular comentários reais (inclua perguntas abertas nas legendas otimizadas para gerar conversa nos comentários).
 - Plataformas escolhidas (retorne exatamente 1 estratégia para cada, mantendo o platformId exato):
 ${platformListText}
 
@@ -689,6 +690,662 @@ Regras obrigatórias de análise:
           error instanceof Error
             ? error.message
             : 'Erro ao salvar agendamento no servidor.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // 24/7 Comment Engagement Bot Engine (Server-side background runner + Webhook)
+  // ============================================================================
+  const BOT_STATE_FILE = path.join(os.tmpdir(), 'pulso-comment-bot.json');
+
+  interface BotConfigState {
+    enabled: boolean;
+    channelId: string;
+    channelTitle: string;
+    tone: 'amigavel' | 'educativo' | 'provocativo_engajamento' | 'direto';
+    includeSubscribeCta: boolean;
+    askFollowUpQuestion: boolean;
+    customInstructions: string;
+    blockedKeywords: string[];
+    checkIntervalSec: number;
+  }
+
+  interface BotLogState {
+    id: string;
+    timestamp: string;
+    commentId: string;
+    authorName: string;
+    commentText: string;
+    replyText: string;
+    videoId: string;
+    status: 'respondido' | 'ignorado' | 'erro';
+    source: 'youtube_bot' | 'webhook_bot';
+    error?: string;
+  }
+
+  interface BotPersistedData {
+    config: BotConfigState;
+    repliedCommentIds: string[];
+    logs: BotLogState[];
+  }
+
+  const DEFAULT_BOT_DATA: BotPersistedData = {
+    config: {
+      enabled: false,
+      channelId: '',
+      channelTitle: '',
+      tone: 'provocativo_engajamento',
+      includeSubscribeCta: true,
+      askFollowUpQuestion: true,
+      customInstructions:
+        'Responder sempre em Português natural, agradecer quem comentou, puxar assunto relacionado ao vídeo e incentivar a pessoa a acompanhar os próximos conteúdos do canal.',
+      blockedKeywords: ['spam', 'divulgação', 'compre seguidores'],
+      checkIntervalSec: 60,
+    },
+    repliedCommentIds: [],
+    logs: [],
+  };
+
+  // Stored strictly in memory on the server (never persisted to disk)
+  let activeYouTubeBotSession: {
+    accessToken: string;
+    channelId: string;
+    channelTitle: string;
+  } | null = null;
+
+  const readBotData = async (): Promise<BotPersistedData> => {
+    try {
+      const raw = await fs.promises.readFile(BOT_STATE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<BotPersistedData>;
+      return {
+        config: { ...DEFAULT_BOT_DATA.config, ...(parsed.config || {}) },
+        repliedCommentIds: Array.isArray(parsed.repliedCommentIds)
+          ? parsed.repliedCommentIds
+          : [],
+        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+      };
+    } catch {
+      return {
+        config: { ...DEFAULT_BOT_DATA.config },
+        repliedCommentIds: [],
+        logs: [],
+      };
+    }
+  };
+
+  const writeBotData = async (data: BotPersistedData) => {
+    const trimmed: BotPersistedData = {
+      config: data.config,
+      repliedCommentIds: data.repliedCommentIds.slice(-500),
+      logs: data.logs.slice(0, 80),
+    };
+    await fs.promises.writeFile(
+      BOT_STATE_FILE,
+      JSON.stringify(trimmed, null, 2),
+      'utf8'
+    );
+  };
+
+  const generateBotReplyText = async (params: {
+    commentText: string;
+    authorName: string;
+    videoContext?: string;
+    config: BotConfigState;
+  }): Promise<{ shouldReply: boolean; replyText: string; skipReason?: string }> => {
+    const { commentText, authorName, videoContext, config } = params;
+    const lowerText = commentText.toLowerCase();
+
+    const matchedBlock = config.blockedKeywords.find(
+      (kw) => kw.trim() && lowerText.includes(kw.trim().toLowerCase())
+    );
+    if (matchedBlock) {
+      return {
+        shouldReply: false,
+        replyText: '',
+        skipReason: `Contém termo bloqueado (${matchedBlock})`,
+      };
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error('Chave da API Gemini não configurada no servidor.');
+    }
+
+    const toneInstructions: Record<BotConfigState['tone'], string> = {
+      amigavel: 'Tom caloroso, acolhedor, próximo e humano, como um criador conversando com um seguidor querido.',
+      educativo: 'Tom didático, atencioso e especialista, agregando valor prático na resposta.',
+      provocativo_engajamento: 'Tom animado e curioso que valida o comentário e faz uma pergunta envolvente para gerar réplicas.',
+      direto: 'Tom objetivo, simpático e ágil (máximo 2 frases curtas).',
+    };
+
+    const prompt = `Você é o assistente oficial de comunidade do canal "${config.channelTitle || 'do criador'}".
+Objetivo principal do canal: atrair novas pessoas, converter inscritos, manter o público fiel e manter a aba de comentários viva e engajada.
+
+Escreva UMA resposta curta e natural em Português (pt-BR) para este comentário:
+- Autor do comentário: ${authorName}
+- Comentário: "${commentText}"
+- Contexto do vídeo: ${videoContext || 'Vídeo publicado no canal'}
+
+Regras obrigatórias:
+- ${toneInstructions[config.tone]}
+- ${
+      config.askFollowUpQuestion
+        ? 'Inclua uma pergunta curta e natural no final para incentivar o espectador a responder de volta (aumentando o engajamento nos comentários).'
+        : 'Não precisa fazer pergunta de volta.'
+    }
+- ${
+      config.includeSubscribeCta
+        ? 'Quando soar natural (especialmente se for alguém novo ou elogiando), convide sutilmente para se inscrever / acompanhar os próximos vídeos, sem parecer robótico.'
+        : 'Não force pedido de inscrição.'
+    }
+- Instruções adicionais do criador: ${config.customInstructions || 'Seja autêntico.'}
+- NUNCA mencione que você é um bot ou IA.
+- Máximo de 280 caracteres. Retorne APENAS o texto final da resposta, sem aspas.`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    const replyText = (response.text ?? '').trim().replace(/^["']|["']$/g, '');
+    if (!replyText) {
+      throw new Error('Modelo não retornou texto de resposta.');
+    }
+    return { shouldReply: true, replyText };
+  };
+
+  let isBotCycleRunning = false;
+
+  const executeYouTubeBotCycle = async (
+    accessToken: string,
+    channelId: string
+  ): Promise<{
+    checkedCount: number;
+    repliedCount: number;
+    skippedCount: number;
+    tokenExpired: boolean;
+    errorMessage?: string;
+  }> => {
+    if (isBotCycleRunning) {
+      return {
+        checkedCount: 0,
+        repliedCount: 0,
+        skippedCount: 0,
+        tokenExpired: false,
+      };
+    }
+
+    isBotCycleRunning = true;
+    try {
+      const botData = await readBotData();
+      const url = new URL(
+        'https://www.googleapis.com/youtube/v3/commentThreads'
+      );
+      url.searchParams.set('part', 'snippet,replies');
+      url.searchParams.set('allThreadsRelatedToChannelId', channelId);
+      url.searchParams.set('maxResults', '15');
+      url.searchParams.set('order', 'time');
+
+      const threadsResp = await fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(12000),
+      });
+
+      if (threadsResp.status === 401) {
+        activeYouTubeBotSession = null;
+        botData.config.enabled = false;
+        botData.logs.unshift({
+          id: `log_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          commentId: '-',
+          authorName: 'Sistema',
+          commentText: 'Verificação periódica do canal',
+          replyText: '',
+          videoId: '-',
+          status: 'erro',
+          source: 'youtube_bot',
+          error:
+            'Sessão Google expirada (~1h). Reconecte na aba Bot 24h ou conecte o Webhook 24h ao Make/n8n.',
+        });
+        await writeBotData(botData);
+        return {
+          checkedCount: 0,
+          repliedCount: 0,
+          skippedCount: 0,
+          tokenExpired: true,
+          errorMessage: 'Sessão Google expirada. Reconecte sua conta.',
+        };
+      }
+
+      const threadsJson = await threadsResp.json().catch(() => ({}));
+      if (!threadsResp.ok) {
+        throw new Error(
+          threadsJson?.error?.message ||
+            `Erro ao ler comentários (HTTP ${threadsResp.status}).`
+        );
+      }
+
+      const items = Array.isArray(threadsJson?.items) ? threadsJson.items : [];
+      let repliedCount = 0;
+      let skippedCount = 0;
+
+      for (const thread of items) {
+        const snippet = (thread.snippet as Record<string, unknown>) || {};
+        const topComment =
+          (snippet.topLevelComment as Record<string, unknown>) || {};
+        const topId = String(topComment.id || '');
+        const topSnippet =
+          (topComment.snippet as Record<string, unknown>) || {};
+        const authorChannel =
+          (topSnippet.authorChannelId as Record<string, unknown>) || {};
+        const authorChannelId = authorChannel.value
+          ? String(authorChannel.value)
+          : '';
+        const authorName = String(
+          topSnippet.authorDisplayName || 'Espectador'
+        );
+        const commentText = String(
+          topSnippet.textOriginal || topSnippet.textDisplay || ''
+        ).trim();
+        const videoId = String(snippet.videoId || '');
+
+        if (!topId || !commentText) continue;
+
+        // Skip comments authored by the channel owner themselves
+        if (authorChannelId && authorChannelId === channelId) {
+          continue;
+        }
+
+        // Skip already replied in bot memory OR if owner already replied on YouTube
+        if (botData.repliedCommentIds.includes(topId)) {
+          continue;
+        }
+        const repliesObj = (thread.replies as Record<string, unknown>) || {};
+        const existingReplies = Array.isArray(repliesObj.comments)
+          ? repliesObj.comments
+          : [];
+        const ownerAlreadyReplied = existingReplies.some(
+          (r: Record<string, unknown>) => {
+            const rs = (r.snippet as Record<string, unknown>) || {};
+            const ra = (rs.authorChannelId as Record<string, unknown>) || {};
+            return ra.value === channelId;
+          }
+        );
+        if (ownerAlreadyReplied) {
+          botData.repliedCommentIds.push(topId);
+          continue;
+        }
+
+        try {
+          const generated = await generateBotReplyText({
+            commentText,
+            authorName,
+            videoContext: `Vídeo ID ${videoId}`,
+            config: botData.config,
+          });
+
+          if (!generated.shouldReply) {
+            skippedCount += 1;
+            botData.repliedCommentIds.push(topId);
+            botData.logs.unshift({
+              id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: new Date().toISOString(),
+              commentId: topId,
+              authorName,
+              commentText,
+              replyText: '',
+              videoId,
+              status: 'ignorado',
+              source: 'youtube_bot',
+              error: generated.skipReason,
+            });
+            continue;
+          }
+
+          const postResp = await fetch(
+            'https://www.googleapis.com/youtube/v3/comments?part=snippet',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                snippet: {
+                  parentId: topId,
+                  textOriginal: generated.replyText,
+                },
+              }),
+              signal: AbortSignal.timeout(12000),
+            }
+          );
+
+          const postJson = await postResp.json().catch(() => ({}));
+          if (!postResp.ok) {
+            throw new Error(
+              postJson?.error?.message || `HTTP ${postResp.status}`
+            );
+          }
+
+          repliedCount += 1;
+          botData.repliedCommentIds.push(topId);
+          botData.logs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: new Date().toISOString(),
+            commentId: topId,
+            authorName,
+            commentText,
+            replyText: generated.replyText,
+            videoId,
+            status: 'respondido',
+            source: 'youtube_bot',
+          });
+
+          // Cap at 5 replies per cycle to stay courteous and avoid rate spikes
+          if (repliedCount >= 5) break;
+        } catch (err: unknown) {
+          botData.logs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: new Date().toISOString(),
+            commentId: topId,
+            authorName,
+            commentText,
+            replyText: '',
+            videoId,
+            status: 'erro',
+            source: 'youtube_bot',
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Erro ao responder comentário',
+          });
+        }
+      }
+
+      await writeBotData(botData);
+      return {
+        checkedCount: items.length,
+        repliedCount,
+        skippedCount,
+        tokenExpired: false,
+      };
+    } catch (err: unknown) {
+      return {
+        checkedCount: 0,
+        repliedCount: 0,
+        skippedCount: 0,
+        tokenExpired: false,
+        errorMessage:
+          err instanceof Error ? err.message : 'Erro no ciclo do bot.',
+      };
+    } finally {
+      isBotCycleRunning = false;
+    }
+  };
+
+  // Background 24/7 loop while server is alive and session is active
+  setInterval(() => {
+    if (!activeYouTubeBotSession) return;
+    readBotData()
+      .then((data) => {
+        if (data.config.enabled && activeYouTubeBotSession) {
+          return executeYouTubeBotCycle(
+            activeYouTubeBotSession.accessToken,
+            activeYouTubeBotSession.channelId
+          );
+        }
+      })
+      .catch(() => {});
+  }, 60_000);
+
+  app.get('/api/comment-bot/state', async (_req, res) => {
+    const data = await readBotData();
+    res.json({
+      config: data.config,
+      logs: data.logs,
+      serverSessionActive: Boolean(activeYouTubeBotSession),
+    });
+  });
+
+  app.post('/api/comment-bot/config', async (req, res) => {
+    try {
+      const data = await readBotData();
+      const body = req.body as Partial<BotConfigState>;
+      data.config = {
+        ...data.config,
+        tone: body.tone ?? data.config.tone,
+        includeSubscribeCta:
+          typeof body.includeSubscribeCta === 'boolean'
+            ? body.includeSubscribeCta
+            : data.config.includeSubscribeCta,
+        askFollowUpQuestion:
+          typeof body.askFollowUpQuestion === 'boolean'
+            ? body.askFollowUpQuestion
+            : data.config.askFollowUpQuestion,
+        customInstructions:
+          typeof body.customInstructions === 'string'
+            ? body.customInstructions.slice(0, 600)
+            : data.config.customInstructions,
+        blockedKeywords: Array.isArray(body.blockedKeywords)
+          ? body.blockedKeywords
+              .map((k) => String(k).trim())
+              .filter(Boolean)
+              .slice(0, 30)
+          : data.config.blockedKeywords,
+        channelId:
+          typeof body.channelId === 'string'
+            ? body.channelId
+            : data.config.channelId,
+        channelTitle:
+          typeof body.channelTitle === 'string'
+            ? body.channelTitle
+            : data.config.channelTitle,
+      };
+      await writeBotData(data);
+      res.json({
+        ok: true,
+        config: data.config,
+        serverSessionActive: Boolean(activeYouTubeBotSession),
+      });
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Erro ao salvar configuração do robô.',
+      });
+    }
+  });
+
+  app.post('/api/comment-bot/activate', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const { channelId, channelTitle } = req.body as {
+        channelId?: string;
+        channelTitle?: string;
+      };
+
+      if (!token || !channelId) {
+        res.status(400).json({
+          error:
+            'Conecte seu canal do YouTube antes de ativar o robô automático.',
+        });
+        return;
+      }
+
+      activeYouTubeBotSession = {
+        accessToken: token,
+        channelId,
+        channelTitle: channelTitle || 'Canal Conectado',
+      };
+
+      const data = await readBotData();
+      data.config.enabled = true;
+      data.config.channelId = channelId;
+      data.config.channelTitle = channelTitle || data.config.channelTitle;
+      await writeBotData(data);
+
+      const cycleResult = await executeYouTubeBotCycle(token, channelId);
+      const updated = await readBotData();
+
+      res.json({
+        ok: true,
+        config: updated.config,
+        logs: updated.logs,
+        serverSessionActive: Boolean(activeYouTubeBotSession),
+        cycleResult,
+      });
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Erro ao ativar o robô.',
+      });
+    }
+  });
+
+  app.post('/api/comment-bot/deactivate', async (_req, res) => {
+    activeYouTubeBotSession = null;
+    const data = await readBotData();
+    data.config.enabled = false;
+    await writeBotData(data);
+    res.json({
+      ok: true,
+      config: data.config,
+      serverSessionActive: false,
+    });
+  });
+
+  app.post('/api/comment-bot/run-now', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const headerToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const { channelId, channelTitle } = req.body as {
+        channelId?: string;
+        channelTitle?: string;
+      };
+
+      const token = headerToken || activeYouTubeBotSession?.accessToken || '';
+      const targetChannelId =
+        channelId || activeYouTubeBotSession?.channelId || '';
+
+      if (!token || !targetChannelId) {
+        res.status(401).json({
+          error: 'Conecte sua conta Google / YouTube para verificar comentários.',
+        });
+        return;
+      }
+
+      if (headerToken && channelId) {
+        activeYouTubeBotSession = {
+          accessToken: headerToken,
+          channelId,
+          channelTitle: channelTitle || 'Canal Conectado',
+        };
+      }
+
+      const cycleResult = await executeYouTubeBotCycle(token, targetChannelId);
+      const updated = await readBotData();
+
+      res.json({
+        ok: true,
+        config: updated.config,
+        logs: updated.logs,
+        serverSessionActive: Boolean(activeYouTubeBotSession),
+        cycleResult,
+      });
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Erro ao executar ciclo de respostas.',
+      });
+    }
+  });
+
+  app.post('/api/comment-bot/generate-preview', async (req, res) => {
+    try {
+      const { commentText, authorName, videoContext } = req.body as {
+        commentText?: string;
+        authorName?: string;
+        videoContext?: string;
+      };
+      if (!commentText || !commentText.trim()) {
+        res.status(400).json({ error: 'Digite um comentário de teste.' });
+        return;
+      }
+      const data = await readBotData();
+      const result = await generateBotReplyText({
+        commentText: commentText.trim(),
+        authorName: authorName?.trim() || 'Visitante',
+        videoContext: videoContext?.trim(),
+        config: data.config,
+      });
+      res.json(result);
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Erro ao gerar resposta de teste.',
+      });
+    }
+  });
+
+  // Permanent 24/7 external webhook endpoint for Make / n8n / Zapier automation
+  app.post('/api/comment-bot/webhook-reply', async (req, res) => {
+    try {
+      const { commentText, authorName, videoTitle, videoId, commentId } =
+        req.body as {
+          commentText?: string;
+          authorName?: string;
+          videoTitle?: string;
+          videoId?: string;
+          commentId?: string;
+        };
+
+      if (!commentText || typeof commentText !== 'string') {
+        res.status(400).json({ error: 'Campo commentText é obrigatório.' });
+        return;
+      }
+
+      const data = await readBotData();
+      const generated = await generateBotReplyText({
+        commentText: commentText.trim(),
+        authorName: authorName?.trim() || 'Inscrito',
+        videoContext: videoTitle?.trim() || 'Vídeo do canal',
+        config: data.config,
+      });
+
+      data.logs.unshift({
+        id: `wh_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: new Date().toISOString(),
+        commentId: commentId || `wh_${Date.now()}`,
+        authorName: authorName?.trim() || 'Inscrito',
+        commentText: commentText.trim(),
+        replyText: generated.replyText,
+        videoId: videoId || '-',
+        status: generated.shouldReply ? 'respondido' : 'ignorado',
+        source: 'webhook_bot',
+        error: generated.skipReason,
+      });
+      await writeBotData(data);
+
+      res.json(generated);
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Erro ao gerar resposta via webhook.',
       });
     }
   });

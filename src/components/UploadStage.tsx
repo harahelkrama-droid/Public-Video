@@ -242,14 +242,14 @@ export function UploadStage({
             </div>
             <div>
               <label htmlFor="creator-goal" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Objetivo principal (opcional)
+                Objetivo do canal (pré-definido)
               </label>
               <input
                 id="creator-goal"
                 type="text"
                 value={creatorGoal}
                 onChange={(e) => onChangeCreatorGoal(e.target.value)}
-                placeholder="Ex: Atrair clientes ou viralizar"
+                placeholder="Atrair pessoas, converter inscritos e gerar comentários"
                 className="w-full h-10 px-3 rounded-lg bg-[#121722] border border-white/10 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
               />
             </div>
