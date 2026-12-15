@@ -141,13 +141,23 @@ export function drawEnhancedFrame(
     });
   }
 
-  // Burned-in synchronized subtitles
-  if (applyEnhancements && settings.enableSubtitles && settings.subtitleCues.length > 0) {
-    const activeCue = settings.subtitleCues.find(
-      (c) => currentTimeSec >= c.startSec && currentTimeSec <= c.endSec
+  // Burned-in synchronized subtitles (prioritizes repaired dialogue text if active)
+  if (applyEnhancements) {
+    const activeRepair = settings.dialogueRepairs?.find(
+      (r) =>
+        r.enabled &&
+        r.correctedText.trim() &&
+        currentTimeSec >= r.startSec &&
+        currentTimeSec <= r.endSec
     );
-    if (activeCue && activeCue.text.trim()) {
-      const subText = activeCue.text.trim();
+    const activeCue = settings.enableSubtitles
+      ? settings.subtitleCues.find(
+          (c) => currentTimeSec >= c.startSec && currentTimeSec <= c.endSec
+        )
+      : undefined;
+
+    const subText = activeRepair?.correctedText.trim() || activeCue?.text.trim() || '';
+    if (subText) {
       const fontSize = Math.max(16, Math.round(canvasWidth * 0.036));
       ctx.font = `700 ${fontSize}px "DM Sans", sans-serif`;
       ctx.textAlign = 'center';
@@ -233,15 +243,52 @@ export async function renderEnhancedVideo(params: {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Falha ao inicializar canvas de renderização.');
 
-  // Route audio through Web Audio API GainNode for loudness normalization
+  // Route audio through Web Audio API GainNode for loudness normalization & dialogue ducking
   const audioCtx = new AudioContext();
   const sourceNode = audioCtx.createMediaElementSource(video);
   const gainNode = audioCtx.createGain();
-  const linearGain = Math.pow(10, settings.audioGainDb / 20);
-  gainNode.gain.value = Math.min(4, Math.max(0.25, linearGain));
+  const linearGain = Math.min(4, Math.max(0.25, Math.pow(10, settings.audioGainDb / 20)));
+  gainNode.gain.value = linearGain;
   const dest = audioCtx.createMediaStreamDestination();
   sourceNode.connect(gainNode);
   gainNode.connect(dest);
+
+  // Decode any enabled dialogue pronunciation repair WAV clips
+  interface DecodedRepair {
+    id: string;
+    startSec: number;
+    endSec: number;
+    buffer: AudioBuffer;
+    playbackRate: number;
+  }
+  const decodedRepairs: DecodedRepair[] = [];
+  for (const patch of settings.dialogueRepairs || []) {
+    if (!patch.enabled || !patch.audioBase64Wav) continue;
+    try {
+      const binary = atob(patch.audioBase64Wav);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const buffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      const slotLen = Math.max(0.4, patch.endSec - patch.startSec);
+      const rate =
+        buffer.duration > slotLen
+          ? Math.min(1.25, buffer.duration / slotLen)
+          : 1.0;
+      const effectiveEnd = Math.max(patch.endSec, patch.startSec + buffer.duration / rate);
+      decodedRepairs.push({
+        id: patch.id,
+        startSec: patch.startSec,
+        endSec: effectiveEnd,
+        buffer,
+        playbackRate: rate,
+      });
+    } catch {
+      // Skip malformed WAV
+    }
+  }
+  const triggeredRepairIds = new Set<string>();
 
   const canvasStream = canvas.captureStream(30);
   const combinedStream = new MediaStream([
@@ -316,6 +363,30 @@ export async function renderEnhancedVideo(params: {
       if (stopped) return;
       const t = video.currentTime;
       drawEnhancedFrame(ctx, video, width, height, settings, t, true);
+
+      // Duck original audio & play corrected TTS dialogue during repaired segments
+      let isDucking = false;
+      for (const rep of decodedRepairs) {
+        if (t >= rep.startSec && t <= rep.endSec) {
+          isDucking = true;
+          if (!triggeredRepairIds.has(rep.id)) {
+            triggeredRepairIds.add(rep.id);
+            const bufSrc = audioCtx.createBufferSource();
+            bufSrc.buffer = rep.buffer;
+            bufSrc.playbackRate.value = rep.playbackRate;
+            const repGain = audioCtx.createGain();
+            repGain.gain.value = Math.max(1.0, linearGain);
+            bufSrc.connect(repGain);
+            repGain.connect(dest);
+            bufSrc.start();
+          }
+        }
+      }
+      gainNode.gain.setTargetAtTime(
+        isDucking ? 0.03 : linearGain,
+        audioCtx.currentTime,
+        0.02
+      );
 
       const pct = Math.min(99, Math.max(0, Math.round(((t - startTime) / renderLength) * 100)));
       onProgress(pct);

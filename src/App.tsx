@@ -52,6 +52,17 @@ function createInitialEnhancementSettings(
   analysis: VideoAnalysisResult
 ): EnhancementSettings {
   const rec = analysis.qualityAudit.recommendedEnhancements;
+  const dialogueRepairs = (analysis.dialogueAudit?.issues || []).map((issue) => ({
+    id: issue.id || `issue_${Math.random().toString(36).slice(2, 7)}`,
+    enabled: true,
+    startSec: issue.startSec,
+    endSec: issue.endSec,
+    spokenText: issue.spokenText,
+    correctedText: issue.correctedText,
+    reason: issue.reason,
+    voice: 'Kore' as const,
+  }));
+
   return {
     ...rec,
     enableHookOverlay: Boolean(
@@ -62,6 +73,7 @@ function createInitialEnhancementSettings(
         rec.subtitleCues &&
         rec.subtitleCues.length > 0
     ),
+    dialogueRepairs,
   };
 }
 
@@ -99,6 +111,7 @@ export default function App() {
   const [enhancementSettings, setEnhancementSettings] =
     useState<EnhancementSettings | null>(null);
   const [enhancedVideoUrl, setEnhancedVideoUrl] = useState<string | null>(null);
+  const [enhancedVideoBlob, setEnhancedVideoBlob] = useState<Blob | null>(null);
   const [enhancedFileName, setEnhancedFileName] = useState<string | null>(null);
 
   const [queue, setQueue] = useState<ScheduledPostItem[]>(() => {
@@ -139,6 +152,7 @@ export default function App() {
     setAnalysis(null);
     setEnhancementSettings(null);
     setEnhancedVideoUrl(null);
+    setEnhancedVideoBlob(null);
     setEnhancedFileName(null);
 
     const meta = await readVideoMetadata(file, nextUrl);
@@ -235,6 +249,7 @@ export default function App() {
       setAnalysis(result);
       setEnhancementSettings(createInitialEnhancementSettings(result));
       setEnhancedVideoUrl(null);
+      setEnhancedVideoBlob(null);
       setEnhancedFileName(null);
       setStage('analyze');
     } catch (err: unknown) {
@@ -258,10 +273,11 @@ export default function App() {
 
   const handleEnhancedRendered = (
     url: string,
-    _blob: Blob,
+    blob: Blob,
     fileName: string
   ) => {
     setEnhancedVideoUrl(url);
+    setEnhancedVideoBlob(blob);
     setEnhancedFileName(fileName);
   };
 
@@ -292,6 +308,7 @@ export default function App() {
     setAnalysis(null);
     setEnhancementSettings(null);
     setEnhancedVideoUrl(null);
+    setEnhancedVideoBlob(null);
     setEnhancedFileName(null);
     setErrorMessage(null);
     setStage('upload');
@@ -522,6 +539,7 @@ export default function App() {
               analysis={analysis}
               videoMeta={videoMeta}
               activeVideoUrl={activePublishUrl}
+              activeVideoBlob={enhancedVideoBlob || videoFile}
               activeFileName={activePublishName}
               isEnhancedVersion={Boolean(enhancedVideoUrl)}
               queue={queue}

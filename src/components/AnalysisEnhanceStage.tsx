@@ -11,9 +11,15 @@ import {
   ArrowRight,
   Loader2,
   Wand2,
+  Mic,
+  Volume2,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import {
+  DialogueRepairPatch,
   EnhancementSettings,
+  TtsVoiceName,
   VideoAnalysisResult,
   VideoMetadata,
 } from '../types';
@@ -219,17 +225,147 @@ export function AnalysisEnhanceStage({
     setCurrentTime(val);
   };
 
+  const synthesizeRepairAudio = async (
+    patch: DialogueRepairPatch
+  ): Promise<string> => {
+    const resp = await fetch('/api/repair-dialogue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        correctedText: patch.correctedText,
+        voice: patch.voice,
+        language: 'pt-BR',
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.audioBase64Wav) {
+      throw new Error(
+        data.error ||
+          'Não foi possível gerar a voz corrigida para este trecho.'
+      );
+    }
+    return data.audioBase64Wav as string;
+  };
+
+  const handleGenerateRepairPatch = async (patchId: string) => {
+    const target = settings.dialogueRepairs.find((p) => p.id === patchId);
+    if (!target || !target.correctedText.trim()) return;
+
+    onUpdateSettings({
+      ...settings,
+      dialogueRepairs: settings.dialogueRepairs.map((p) =>
+        p.id === patchId ? { ...p, isGenerating: true, error: undefined } : p
+      ),
+    });
+
+    try {
+      const audioBase64Wav = await synthesizeRepairAudio(target);
+      onUpdateSettings({
+        ...settings,
+        dialogueRepairs: settings.dialogueRepairs.map((p) =>
+          p.id === patchId
+            ? { ...p, isGenerating: false, audioBase64Wav, error: undefined }
+            : p
+        ),
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao sintetizar voz.';
+      onUpdateSettings({
+        ...settings,
+        dialogueRepairs: settings.dialogueRepairs.map((p) =>
+          p.id === patchId ? { ...p, isGenerating: false, error: msg } : p
+        ),
+      });
+    }
+  };
+
+  const handlePlayRepairPreview = (audioBase64Wav: string) => {
+    const audio = new Audio(`data:audio/wav;base64,${audioBase64Wav}`);
+    audio.play().catch(() => {});
+  };
+
+  const handleAddDialogueRepair = () => {
+    const start = Math.max(0, Math.round(currentTime * 10) / 10);
+    const end = Math.min(
+      Math.max(start + 1.5, videoMeta.durationSec),
+      Math.round((start + 2.5) * 10) / 10
+    );
+    const newPatch: DialogueRepairPatch = {
+      id: `manual_${Date.now()}`,
+      enabled: true,
+      startSec: start,
+      endSec: end,
+      spokenText: '',
+      correctedText: '',
+      reason: 'Correção manual de nome ou pronúncia',
+      voice: 'Kore',
+    };
+    onUpdateSettings({
+      ...settings,
+      dialogueRepairs: [...settings.dialogueRepairs, newPatch],
+    });
+  };
+
+  const handleUpdateRepairPatch = (
+    patchId: string,
+    patch: Partial<DialogueRepairPatch>
+  ) => {
+    onUpdateSettings({
+      ...settings,
+      dialogueRepairs: settings.dialogueRepairs.map((p) =>
+        p.id === patchId
+          ? {
+              ...p,
+              ...patch,
+              // Clear stale audio if text or voice changed
+              audioBase64Wav:
+                patch.correctedText !== undefined || patch.voice !== undefined
+                  ? undefined
+                  : p.audioBase64Wav,
+            }
+          : p
+      ),
+    });
+  };
+
+  const handleRemoveRepairPatch = (patchId: string) => {
+    onUpdateSettings({
+      ...settings,
+      dialogueRepairs: settings.dialogueRepairs.filter((p) => p.id !== patchId),
+    });
+  };
+
   const handleRenderVideo = async () => {
     setIsRendering(true);
     setRenderProgress(0);
     setRenderError(null);
     try {
+      // Synthesize any enabled dialogue repair patches that do not have audio yet
+      let activeSettings = settings;
+      const pendingPatches = settings.dialogueRepairs.filter(
+        (p) => p.enabled && p.correctedText.trim() && !p.audioBase64Wav
+      );
+
+      if (pendingPatches.length > 0 && analysisMode === 'server-gemini') {
+        const updatedRepairs = [...settings.dialogueRepairs];
+        for (let i = 0; i < updatedRepairs.length; i += 1) {
+          const item = updatedRepairs[i];
+          if (item.enabled && item.correctedText.trim() && !item.audioBase64Wav) {
+            const wav = await synthesizeRepairAudio(item);
+            updatedRepairs[i] = { ...item, audioBase64Wav: wav };
+          }
+        }
+        activeSettings = { ...settings, dialogueRepairs: updatedRepairs };
+        onUpdateSettings(activeSettings);
+      }
+
       const result = await renderEnhancedVideo({
         sourceUrl: videoUrl,
         sourceWidth: videoMeta.width,
         sourceHeight: videoMeta.height,
         durationSec: videoMeta.durationSec,
-        settings,
+        settings: activeSettings,
         onProgress: setRenderProgress,
       });
       const baseName = videoMeta.name.replace(/\.[^.]+$/, '');
@@ -526,6 +662,239 @@ export function AnalysisEnhanceStage({
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+
+          {/* Dialogue & Pronunciation Repair Studio */}
+          <div className="rounded-xl bg-[#121722] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Mic className="w-4 h-4 text-blue-400" />
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Correção de Diálogo e Pronúncia
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddDialogueRepair}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar Correção de Fala
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {analysis.dialogueAudit?.transcriptSummary && (
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {analysis.dialogueAudit.transcriptSummary}
+                </p>
+              )}
+
+              {settings.dialogueRepairs.length === 0 ? (
+                <div className="text-xs text-slate-400 py-2">
+                  Nenhum erro de pronúncia ou nome incorreto foi listado ainda. Se algum nome ou termo ficou errado no vídeo, clique em <strong className="text-slate-200">Adicionar Correção de Fala</strong> no segundo exato para substituir o áudio pela pronúncia correta.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {settings.dialogueRepairs.map((patch) => (
+                    <div
+                      key={patch.id}
+                      className={`p-4 rounded-lg border space-y-3 ${
+                        patch.enabled
+                          ? 'bg-slate-900/70 border-white/10'
+                          : 'bg-slate-900/30 border-white/[0.05] opacity-60'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={patch.enabled}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                enabled: e.target.checked,
+                              })
+                            }
+                            className="w-4 h-4 accent-blue-500"
+                          />
+                          <span>Substituir trecho na dublagem</span>
+                        </label>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-400">
+                            {patch.reason}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRepairPatch(patch.id)}
+                            aria-label="Remover correção"
+                            className="text-slate-500 hover:text-red-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Início (s)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            step={0.1}
+                            value={patch.startSec}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                startSec: Math.max(0, Number(e.target.value)),
+                              })
+                            }
+                            className="w-full h-8 px-2.5 rounded bg-slate-950 border border-white/10 text-xs font-mono tabular-nums text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Fim (s)
+                          </label>
+                          <input
+                            type="number"
+                            min={0.2}
+                            step={0.1}
+                            value={patch.endSec}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                endSec: Math.max(
+                                  patch.startSec + 0.3,
+                                  Number(e.target.value)
+                                ),
+                              })
+                            }
+                            className="w-full h-8 px-2.5 rounded bg-slate-950 border border-white/10 text-xs font-mono tabular-nums text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Voz da dublagem
+                          </label>
+                          <select
+                            value={patch.voice}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                voice: e.target.value as TtsVoiceName,
+                              })
+                            }
+                            className="w-full h-8 px-2 rounded bg-slate-950 border border-white/10 text-xs text-slate-100"
+                          >
+                            <option value="Kore">Kore (Feminina)</option>
+                            <option value="Zephyr">Zephyr (Suave)</option>
+                            <option value="Puck">Puck (Masculina)</option>
+                            <option value="Charon">Charon (Grave)</option>
+                            <option value="Fenrir">Fenrir (Firme)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Como saiu no vídeo (incorreto)
+                          </label>
+                          <input
+                            type="text"
+                            value={patch.spokenText}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                spokenText: e.target.value,
+                              })
+                            }
+                            placeholder="Ex: fulano falou 'Gugle'"
+                            className="w-full h-8 px-2.5 rounded bg-slate-950 border border-white/10 text-xs text-slate-300"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Texto e pronúncia corretos
+                          </label>
+                          <input
+                            type="text"
+                            value={patch.correctedText}
+                            onChange={(e) =>
+                              handleUpdateRepairPatch(patch.id, {
+                                correctedText: e.target.value,
+                              })
+                            }
+                            placeholder="Ex: Google"
+                            className="w-full h-8 px-2.5 rounded bg-slate-950 border border-blue-500/40 text-xs text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={
+                              patch.isGenerating ||
+                              !patch.correctedText.trim() ||
+                              analysisMode === 'browser-vision'
+                            }
+                            onClick={() => handleGenerateRepairPatch(patch.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 text-xs font-medium text-white transition-colors cursor-pointer"
+                          >
+                            {patch.isGenerating ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Gerando voz...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Mic className="w-3.5 h-3.5" />
+                                <span>
+                                  {patch.audioBase64Wav
+                                    ? 'Regerar Voz'
+                                    : 'Gerar Voz Corrigida'}
+                                </span>
+                              </>
+                            )}
+                          </button>
+
+                          {patch.audioBase64Wav && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handlePlayRepairPreview(patch.audioBase64Wav!)
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-xs font-medium text-emerald-300 transition-colors cursor-pointer"
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                              <span>Ouvir Prévia</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {patch.audioBase64Wav && (
+                          <span className="text-[11px] text-emerald-400">
+                            Áudio pronto para mixagem
+                          </span>
+                        )}
+                      </div>
+
+                      {patch.error && (
+                        <div className="text-xs text-red-300">
+                          {patch.error}
+                        </div>
+                      )}
+                      {analysisMode === 'browser-vision' && (
+                        <div className="text-[11px] text-amber-300/90">
+                          Síntese de voz requer o servidor full-stack ativo; no modo estático, a correção atualizará a legenda na tela.
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 

@@ -470,6 +470,12 @@ export async function analyzeVideoLocallyInBrowser(params: {
       )}%`,
       durationEstimateSec: videoMeta.durationSec,
     },
+    dialogueAudit: {
+      transcriptSummary:
+        'Análise automática de fala exige o servidor full-stack. Você pode adicionar correções manuais de nomes ou falas abaixo.',
+      pronunciationIssuesFound: false,
+      issues: [],
+    },
     qualityAudit: {
       enhancementNeeded,
       overallVerdict: enhancementNeeded

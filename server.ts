@@ -18,6 +18,17 @@ const ai = new GoogleGenAI({
   },
 });
 
+// Audio TTS requires v1beta
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
 const upload = multer({
   dest: path.join(os.tmpdir(), 'pulso-uploads'),
   limits: {
@@ -64,6 +75,41 @@ const analysisSchema = {
         'visualMood',
         'durationEstimateSec',
       ],
+    },
+    dialogueAudit: {
+      type: Type.OBJECT,
+      properties: {
+        transcriptSummary: { type: Type.STRING },
+        pronunciationIssuesFound: { type: Type.BOOLEAN },
+        issues: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              startSec: { type: Type.NUMBER },
+              endSec: { type: Type.NUMBER },
+              spokenText: { type: Type.STRING },
+              correctedText: { type: Type.STRING },
+              reason: { type: Type.STRING },
+              severity: {
+                type: Type.STRING,
+                enum: ['ajuste', 'critico'],
+              },
+            },
+            required: [
+              'id',
+              'startSec',
+              'endSec',
+              'spokenText',
+              'correctedText',
+              'reason',
+              'severity',
+            ],
+          },
+        },
+      },
+      required: ['transcriptSummary', 'pronunciationIssuesFound', 'issues'],
     },
     qualityAudit: {
       type: Type.OBJECT,
@@ -194,7 +240,7 @@ const analysisSchema = {
       },
     },
   },
-  required: ['contentSummary', 'qualityAudit', 'platformStrategies'],
+  required: ['contentSummary', 'dialogueAudit', 'qualityAudit', 'platformStrategies'],
 };
 
 function isPrivateHost(hostname: string): boolean {
@@ -291,9 +337,14 @@ Contexto do envio:
 ${platformListText}
 
 Regras obrigatórias de análise:
-1. Qualidade e Melhoria (qualityAudit):
-   - Avalie tecnicamente iluminação/exposição, contraste, nitidez, enquadramento/proporção para as plataformas escolhidas, clareza de áudio, gancho nos 3 segundos iniciais e ritmo.
-   - Defina enhancementNeeded = true se houver qualquer ganho real possível em cor, luz, volume de áudio, corte de silêncio inicial/final, re-enquadramento (ex: 9:16 para vídeos verticais/curtos) ou inserção de gancho visual/legendas. Se o vídeo já estiver tecnicamente impecável, defina enhancementNeeded = false e mantenha ajustes próximos de 0.
+1. Análise de Diálogo e Pronúncia (dialogueAudit):
+   - Ouça com máxima atenção toda a fala do vídeo e faça o resumo transcrito em transcriptSummary.
+   - Identifique TODOS os trechos em que nomes próprios, marcas, termos estrangeiros, números ou palavras tenham sido pronunciados incorretamente, engasgados, trocados ou com dicção confusa.
+   - Se encontrar problemas de fala/pronúncia, marque pronunciationIssuesFound = true e liste cada trecho em issues com startSec e endSec exatos, spokenText (como foi dito ou soou), correctedText (como deve ser falado corretamente em Português natural), reason (motivo da correção) e severity ("ajuste" ou "critico").
+   - Se o vídeo não tiver fala ou a pronúncia estiver 100% correta, marque pronunciationIssuesFound = false e retorne issues = [].
+2. Qualidade e Melhoria (qualityAudit):
+   - Avalie tecnicamente iluminação/exposição, contraste, nitidez, enquadramento/proporção para as plataformas escolhidas, clareza de áudio e diálogo/pronúncia, gancho nos 3 segundos iniciais e ritmo.
+   - Defina enhancementNeeded = true se houver qualquer ganho real possível em cor, luz, volume de áudio, correção de pronúncia/diálogo, corte de silêncio inicial/final, re-enquadramento (ex: 9:16 para vídeos verticais/curtos) ou inserção de gancho visual/legendas.
    - Em recommendedEnhancements:
      * brightness: entre -30 e 30 (0 = sem alteração)
      * contrast: entre -20 e 40 (0 = sem alteração)
@@ -304,8 +355,8 @@ Regras obrigatórias de análise:
      * trimStartSec e trimEndSec: segundos para cortar se houver silêncio ou hesitação no início/fim (0 se não precisar)
      * targetAspectRatio: escolha "9:16", "16:9", "1:1" ou "original" considerando as plataformas selecionadas
      * recommendedHookOverlay: texto curto e magnético (máx 7 palavras) para exibir nos 3 primeiros segundos
-     * subtitleCues: até 8 trechos de legenda sincronizados com startSec e endSec baseados no que é dito ou mostrado no vídeo
-2. Estratégia e Melhor Horário por Plataforma (platformStrategies):
+     * subtitleCues: até 8 trechos de legenda sincronizados com startSec e endSec baseados no diálogo corrigido do vídeo
+3. Estratégia e Melhor Horário por Plataforma (platformStrategies):
    - Retorne EXATAMENTE ${selectedPlatforms.length} objetos, um para cada platformId selecionado, na mesma ordem.
    - Analise o nicho e conteúdo específico do vídeo para determinar o MELHOR dia da semana e janela exata de horário no fuso ${timezone} para atingir o máximo de visualizações e engajamento.
    - Em hourlyEngagementCurve, forneça exatamente 12 pontos cobrindo os horários: ["06h", "08h", "10h", "12h", "14h", "16h", "18h", "19h", "20h", "21h", "22h", "23h"] com valores inteiros de engagementIndex (10 a 100) refletindo o pico de audiência deste nicho na plataforma específica.
@@ -440,6 +491,204 @@ Regras obrigatórias de análise:
       const err = error as { message?: string };
       res.status(500).json({
         error: err?.message || 'Erro ao enviar payload para o webhook de publicação.',
+      });
+    }
+  });
+
+  app.post('/api/repair-dialogue', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'Chave da API Gemini não configurada no servidor.',
+        });
+        return;
+      }
+
+      const { correctedText, voice, style, language } = req.body as {
+        correctedText?: string;
+        voice?: string;
+        style?: string;
+        language?: string;
+      };
+
+      const cleanText = typeof correctedText === 'string' ? correctedText.trim() : '';
+      if (!cleanText || cleanText.length > 500) {
+        res.status(400).json({
+          error: 'Informe um texto corrigido válido (até 500 caracteres).',
+        });
+        return;
+      }
+
+      const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+      const chosenVoice = allowedVoices.includes(voice || '') ? voice! : 'Kore';
+
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: cleanText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style:
+                  style ||
+                  'Natural, clear, articulate Brazilian Portuguese creator voice with crisp name pronunciation',
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: language || 'pt-BR',
+              voice: chosenVoice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        throw new Error('O modelo de voz não retornou áudio.');
+      }
+
+      res.json({
+        audioBase64Wav: audio.data,
+        mimeType: 'audio/wav',
+      });
+    } catch (error: unknown) {
+      const err = error as { status?: number; message?: string };
+      console.error('Erro na geração de correção de diálogo:', err);
+      const status = typeof err?.status === 'number' ? err.status : 500;
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        error:
+          err?.message ||
+          'Falha ao gerar áudio com pronúncia corrigida.',
+      });
+    }
+  });
+
+  // Persistent Server-Side Scheduled Webhook Runner
+  const SCHEDULE_FILE = path.join(os.tmpdir(), 'pulso-scheduled-jobs.json');
+
+  interface ServerScheduledJob {
+    id: string;
+    platformId: string;
+    platformName: string;
+    scheduledAtIso: string;
+    webhookUrl: string;
+    payload: Record<string, unknown>;
+    status: 'agendado_servidor' | 'enviado_no_horario' | 'falha_envio';
+    errorMessage?: string;
+    createdAt: string;
+  }
+
+  const readScheduledJobs = async (): Promise<ServerScheduledJob[]> => {
+    try {
+      const raw = await fs.promises.readFile(SCHEDULE_FILE, 'utf8');
+      return JSON.parse(raw) as ServerScheduledJob[];
+    } catch {
+      return [];
+    }
+  };
+
+  const writeScheduledJobs = async (jobs: ServerScheduledJob[]) => {
+    await fs.promises.writeFile(SCHEDULE_FILE, JSON.stringify(jobs, null, 2), 'utf8');
+  };
+
+  const processDueScheduledJobs = async () => {
+    const jobs = await readScheduledJobs();
+    const now = Date.now();
+    let changed = false;
+
+    for (const job of jobs) {
+      if (job.status !== 'agendado_servidor') continue;
+      const targetTime = new Date(job.scheduledAtIso).getTime();
+      if (!Number.isFinite(targetTime) || targetTime > now) continue;
+
+      changed = true;
+      try {
+        const parsed = new URL(job.webhookUrl);
+        if (parsed.protocol !== 'https:' || isPrivateHost(parsed.hostname)) {
+          throw new Error('URL de webhook inválida ou privada.');
+        }
+        const resp = await fetch(parsed.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(job.payload),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        job.status = 'enviado_no_horario';
+      } catch (err: unknown) {
+        job.status = 'falha_envio';
+        job.errorMessage = err instanceof Error ? err.message : 'Erro no envio agendado';
+      }
+    }
+
+    if (changed) {
+      await writeScheduledJobs(jobs);
+    }
+  };
+
+  setInterval(() => {
+    processDueScheduledJobs().catch(() => {});
+  }, 15_000);
+
+  app.get('/api/schedule-jobs', async (_req, res) => {
+    const jobs = await readScheduledJobs();
+    res.json({ jobs });
+  });
+
+  app.post('/api/schedule-job', async (req, res) => {
+    try {
+      const { platformId, platformName, scheduledAtIso, webhookUrl, payload } =
+        req.body as Partial<ServerScheduledJob>;
+
+      if (!platformId || !platformName || !scheduledAtIso || !webhookUrl) {
+        res.status(400).json({ error: 'Dados obrigatórios de agendamento ausentes.' });
+        return;
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(webhookUrl);
+      } catch {
+        res.status(400).json({ error: 'Formato de URL de webhook inválido.' });
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:' || isPrivateHost(parsedUrl.hostname)) {
+        res.status(400).json({
+          error: 'Apenas URLs HTTPS públicas são permitidas para automação.',
+        });
+        return;
+      }
+
+      const jobs = await readScheduledJobs();
+      const job: ServerScheduledJob = {
+        id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        platformId,
+        platformName,
+        scheduledAtIso,
+        webhookUrl,
+        payload: payload ?? {},
+        status: 'agendado_servidor',
+        createdAt: new Date().toISOString(),
+      };
+      jobs.unshift(job);
+      await writeScheduledJobs(jobs.slice(0, 100));
+      res.json({ ok: true, job });
+    } catch (error: unknown) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Erro ao salvar agendamento no servidor.',
       });
     }
   });

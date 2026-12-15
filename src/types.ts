@@ -8,6 +8,8 @@ export type PlatformId =
   | 'kwai'
   | 'facebook_reels';
 
+export type TtsVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+
 export interface PlatformOption {
   id: PlatformId;
   name: string;
@@ -32,6 +34,30 @@ export interface SubtitleCue {
   text: string;
 }
 
+export interface DialogueIssue {
+  id: string;
+  startSec: number;
+  endSec: number;
+  spokenText: string;
+  correctedText: string;
+  reason: string;
+  severity: 'ajuste' | 'critico';
+}
+
+export interface DialogueRepairPatch {
+  id: string;
+  enabled: boolean;
+  startSec: number;
+  endSec: number;
+  spokenText: string;
+  correctedText: string;
+  reason: string;
+  voice: TtsVoiceName;
+  audioBase64Wav?: string;
+  isGenerating?: boolean;
+  error?: string;
+}
+
 export interface EnhancementSettings {
   brightness: number; // -30 to +30
   contrast: number; // -20 to +40
@@ -46,6 +72,7 @@ export interface EnhancementSettings {
   enableHookOverlay: boolean;
   enableSubtitles: boolean;
   subtitleCues: SubtitleCue[];
+  dialogueRepairs: DialogueRepairPatch[];
   enhancementReason: string;
 }
 
@@ -85,16 +112,28 @@ export interface VideoAnalysisResult {
     visualMood: string;
     durationEstimateSec: number;
   };
+  dialogueAudit?: {
+    transcriptSummary: string;
+    pronunciationIssuesFound: boolean;
+    issues: DialogueIssue[];
+  };
   qualityAudit: {
     enhancementNeeded: boolean;
     overallVerdict: string;
     checks: QualityCheckItem[];
     recommendedEnhancements: Omit<
       EnhancementSettings,
-      'enableHookOverlay' | 'enableSubtitles'
+      'enableHookOverlay' | 'enableSubtitles' | 'dialogueRepairs'
     >;
   };
   platformStrategies: PlatformStrategy[];
+}
+
+export interface YouTubeChannelInfo {
+  id: string;
+  title: string;
+  thumbnailUrl?: string;
+  subscriberCount?: string;
 }
 
 export interface ScheduledPostItem {
@@ -111,7 +150,15 @@ export interface ScheduledPostItem {
   title: string;
   caption: string;
   hashtags: string[];
-  status: 'agendado' | 'pronto_para_envio' | 'enviado_webhook' | 'publicado_manual';
+  status:
+    | 'agendado'
+    | 'agendado_youtube'
+    | 'publicado_youtube'
+    | 'agendado_servidor'
+    | 'enviado_webhook'
+    | 'publicado_manual';
+  youtubeVideoId?: string;
+  youtubeUrl?: string;
   webhookDispatched?: boolean;
 }
 
