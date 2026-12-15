@@ -12,6 +12,7 @@ import { UploadStage } from './components/UploadStage';
 import { AnalysisEnhanceStage } from './components/AnalysisEnhanceStage';
 import { TimingStrategyStage } from './components/TimingStrategyStage';
 import { PublishStage } from './components/PublishStage';
+import { analyzeVideoLocallyInBrowser } from './utils/localVideoAnalyzer';
 
 type StudioStage = 'upload' | 'analyze' | 'timing' | 'publish';
 
@@ -92,6 +93,9 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [analysis, setAnalysis] = useState<VideoAnalysisResult | null>(null);
+  const [analysisMode, setAnalysisMode] = useState<
+    'server-gemini' | 'browser-vision'
+  >('server-gemini');
   const [enhancementSettings, setEnhancementSettings] =
     useState<EnhancementSettings | null>(null);
   const [enhancedVideoUrl, setEnhancedVideoUrl] = useState<string | null>(null);
@@ -154,11 +158,11 @@ export default function App() {
   };
 
   const handleStartAnalysis = async () => {
-    if (!videoFile || selectedPlatforms.length === 0) return;
+    if (!videoFile || !videoUrl || selectedPlatforms.length === 0) return;
 
     setIsAnalyzing(true);
     setErrorMessage(null);
-    setAnalysisStageLabel('Enviando vídeo...');
+    setAnalysisStageLabel('Analisando vídeo...');
 
     const stageTimer1 = setTimeout(() => {
       setAnalysisStageLabel('Analisando imagem, áudio e ritmo...');
@@ -168,35 +172,66 @@ export default function App() {
     }, 4500);
 
     try {
-      const formData = new FormData();
-      formData.append('video', videoFile);
-      formData.append('platforms', JSON.stringify(selectedPlatforms));
-      formData.append('timezone', timezone);
-      formData.append('creatorGoal', creatorGoal);
-      if (videoMeta) {
-        formData.append('durationSec', String(videoMeta.durationSec));
-        formData.append('width', String(videoMeta.width));
-        formData.append('height', String(videoMeta.height));
-      }
+      const isKnownStaticHost =
+        typeof window !== 'undefined' &&
+        window.location.hostname.endsWith('.github.io');
 
-      const response = await fetch('/api/analyze-video', {
-        method: 'POST',
-        body: formData,
-      });
+      let result: VideoAnalysisResult | null = null;
+      let usedMode: 'server-gemini' | 'browser-vision' = 'server-gemini';
 
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        if (response.status === 404 || response.status === 405) {
-          throw new Error(
-            'Servidor de análise não encontrado neste endereço estático. Para usar a análise de IA, execute o servidor full-stack (npm run dev / Cloud Run).'
-          );
+      if (!isKnownStaticHost) {
+        setAnalysisStageLabel('Enviando vídeo...');
+        const formData = new FormData();
+        formData.append('video', videoFile);
+        formData.append('platforms', JSON.stringify(selectedPlatforms));
+        formData.append('timezone', timezone);
+        formData.append('creatorGoal', creatorGoal);
+        if (videoMeta) {
+          formData.append('durationSec', String(videoMeta.durationSec));
+          formData.append('width', String(videoMeta.width));
+          formData.append('height', String(videoMeta.height));
         }
-        throw new Error(
-          data.error || 'Falha ao analisar o vídeo. Tente novamente.'
-        );
+
+        const response = await fetch('/api/analyze-video', {
+          method: 'POST',
+          body: formData,
+        });
+
+        if (response.status === 404 || response.status === 405) {
+          usedMode = 'browser-vision';
+        } else {
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(
+              data.error || 'Falha ao analisar o vídeo. Tente novamente.'
+            );
+          }
+          result = data as VideoAnalysisResult;
+        }
+      } else {
+        usedMode = 'browser-vision';
       }
 
-      const result = data as VideoAnalysisResult;
+      if (!result) {
+        setAnalysisStageLabel('Medindo frames e enquadramento...');
+        const meta: VideoMetadata = videoMeta ?? {
+          name: videoFile.name,
+          sizeBytes: videoFile.size,
+          mimeType: videoFile.type || 'video/mp4',
+          durationSec: 15,
+          width: 0,
+          height: 0,
+        };
+        result = await analyzeVideoLocallyInBrowser({
+          videoUrl,
+          videoMeta: meta,
+          selectedPlatforms,
+          timezone,
+          creatorGoal,
+        });
+      }
+
+      setAnalysisMode(usedMode);
       setAnalysis(result);
       setEnhancementSettings(createInitialEnhancementSettings(result));
       setEnhancedVideoUrl(null);
@@ -461,6 +496,7 @@ export default function App() {
             enhancementSettings && (
               <AnalysisEnhanceStage
                 analysis={analysis}
+                analysisMode={analysisMode}
                 videoUrl={videoUrl}
                 videoMeta={videoMeta}
                 settings={enhancementSettings}

@@ -26,6 +26,7 @@ import { formatDuration } from '../data/platforms';
 
 interface AnalysisEnhanceStageProps {
   analysis: VideoAnalysisResult;
+  analysisMode?: 'server-gemini' | 'browser-vision';
   videoUrl: string;
   videoMeta: VideoMetadata;
   settings: EnhancementSettings;
@@ -41,6 +42,7 @@ type PreviewMode = 'enhanced' | 'original' | 'split';
 
 export function AnalysisEnhanceStage({
   analysis,
+  analysisMode = 'server-gemini',
   videoUrl,
   videoMeta,
   settings,
@@ -265,6 +267,11 @@ export function AnalysisEnhanceStage({
           <p className="text-sm text-slate-400">
             {qualityAudit.overallVerdict}
           </p>
+          {analysisMode === 'browser-vision' && (
+            <p className="text-xs text-blue-300/90">
+              Modo estático ativo (GitHub Pages): luminância, contraste, cor, proporção e ritmo foram medidos diretamente nos frames do vídeo no seu navegador.
+            </p>
+          )}
         </div>
 
         <button
